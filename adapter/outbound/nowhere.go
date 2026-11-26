@@ -12,7 +12,6 @@ import (
 
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/log"
 	nwtransport "github.com/metacubex/mihomo/transport/nowhere"
 	"github.com/metacubex/mihomo/transport/nowhere/core/morph"
 	"github.com/metacubex/mihomo/transport/nowhere/core/qio"
@@ -161,6 +160,10 @@ func NewNowhere(option NowhereOption) (*Nowhere, error) {
 	if err != nil {
 		return nil, fmt.Errorf("nowhere %s: %w", option.Name, err)
 	}
+	morphCipher, err := nwtransport.ParseNowhereMorphCipher(option.Cipher)
+	if err != nil {
+		return nil, fmt.Errorf("nowhere %s: %w", option.Name, err)
+	}
 	if err := validateNowhereOutbound(option); err != nil {
 		return nil, fmt.Errorf("nowhere %s: %w", option.Name, err)
 	}
@@ -190,12 +193,19 @@ func NewNowhere(option NowhereOption) (*Nowhere, error) {
 	// transport is wrapped inside the vendored Vector, so only QUIC needs the
 	// keys here.
 	var morphKeys *morph.Keys
+	datagramOverhead := 0
 	if netName == nwtransport.NowhereNetUDP && morphEnabled {
-		morphKeys = nwtransport.Nw3MorphKeys(option.Password)
+		morphKeys, err = nwtransport.Nw3MorphKeysWithCipher(option.Password, morphCipher)
+		if err != nil {
+			return nil, fmt.Errorf("nowhere %s: %w", option.Name, err)
+		}
+		datagramOverhead = nwtransport.NowhereMorphDatagramOverhead
 	}
 	cfg := vector.Config{
-		SharedKey: option.Password,
-		Morph:     morphEnabled,
+		SharedKey:        option.Password,
+		Morph:            morphEnabled,
+		MorphCipher:      morphCipher,
+		DatagramOverhead: datagramOverhead,
 	}
 	switch netName {
 	case nwtransport.NowhereNetTCP:
@@ -209,16 +219,23 @@ func NewNowhere(option NowhereOption) (*Nowhere, error) {
 		}
 		cfg.TLS = tlsConfig
 	default:
+		quicTLSConfig, err := nw3QUICClientTLSConfig(option, serverName)
+		if err != nil {
+			return nil, err
+		}
+		packetDialer := nwtransport.NewSourceBoundDialer(nwtransport.DialPolicy{}, hostDialer)
+		cc := orDefault(option.CongestionController, "bbr")
+		cwnd := orInt(option.CWND, 32)
 		cfg.DialQUIC = func(ctx context.Context) (qio.Conn, error) {
 			return nwtransport.DialNowhereQUIC(
 				ctx,
-				nwtransport.NewSourceBoundDialer(nwtransport.DialPolicy{}, hostDialer),
+				packetDialer,
 				addr,
-				nw3QUICClientTLSConfig(option, serverName),
+				quicTLSConfig.Clone(),
 				nil,
 				morphKeys,
-				orDefault(option.CongestionController, "bbr"),
-				orInt(option.CWND, 32),
+				cc,
+				cwnd,
 			)
 		}
 	}
@@ -303,7 +320,11 @@ func nw3ClientTLSConfig(option NowhereOption, serverName string) (*stdtls.Config
 // nw3QUICClientTLSConfig is the metacubex/tls counterpart Mihomo's QUIC stack
 // speaks. It mirrors nw3ClientTLSConfig: same pins, same TLS 1.3 / ALPN nw3, no
 // session resumption.
-func nw3QUICClientTLSConfig(option NowhereOption, serverName string) *tls.Config {
+func nw3QUICClientTLSConfig(option NowhereOption, serverName string) (*tls.Config, error) {
+	pin, err := nwtransport.Nw3ParseCertificatePin(option.Pin)
+	if err != nil {
+		return nil, err
+	}
 	tlsConfig := &tls.Config{
 		ServerName:         serverName,
 		MinVersion:         tls.VersionTLS13,
@@ -312,13 +333,13 @@ func nw3QUICClientTLSConfig(option NowhereOption, serverName string) *tls.Config
 		ClientSessionCache: nil,
 		InsecureSkipVerify: option.SkipCertVerify,
 	}
-	if option.Pin != "" {
-		if verifier, err := nwtransport.Nw3PeerCertificatePinVerifier(option.Pin); err == nil {
-			tlsConfig.InsecureSkipVerify = true
-			tlsConfig.VerifyPeerCertificate = verifier
-		} else {
-			log.Warnln("[Nowhere](%s) invalid pin: %s", option.Name, err)
+	if pin != "" {
+		verifier, err := nwtransport.Nw3PeerCertificatePinVerifier(pin)
+		if err != nil {
+			return nil, err
 		}
+		tlsConfig.InsecureSkipVerify = true
+		tlsConfig.VerifyPeerCertificate = verifier
 	}
-	return tlsConfig
+	return tlsConfig, nil
 }

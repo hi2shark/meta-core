@@ -366,16 +366,82 @@ func TestConvertsV2RayNowhere(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-// TestConvertsV2RayNowhereIgnoresLegacyNet pins that the removed net= alias is
-// no longer honored: carriers fall back to the udp/udp default and no network
-// key is emitted.
-func TestConvertsV2RayNowhereIgnoresLegacyNet(t *testing.T) {
-	proxies, err := ConvertsV2Ray([]byte("nowhere://secret@example.com:2077?net=tcp#legacy"))
-	assert.Nil(t, err)
-	assert.Len(t, proxies, 1)
-	assert.Equal(t, "udp", proxies[0]["up"])
-	assert.Equal(t, "udp", proxies[0]["down"])
-	assert.NotContains(t, proxies[0], "network")
+// TestConvertsV2RayNowhereNW3 covers Nowhere 3 / 3.4 share links including
+// net=tcp|udp, morph=0|1, cipher=chacha|aes, sni, pin, insecure, and literal-key
+// first-value query semantics.
+func TestConvertsV2RayNowhereNW3(t *testing.T) {
+	const nw3Key = "0123456789abcdef0123456789abcdef"
+	const nw3Pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	t.Run("full 3.4 udp aes share link", func(t *testing.T) {
+		link := "nowhere://" + nw3Key + "@example.com:2077?net=udp&morph=1&cipher=aes&sni=edge.example.com&pin=" + nw3Pin + "#nw3-aes"
+		proxies, err := ConvertsV2Ray([]byte(link))
+		assert.NoError(t, err)
+		assert.Equal(t, []map[string]any{
+			{
+				"name":     "nw3-aes",
+				"type":     "nowhere",
+				"server":   "example.com",
+				"port":     "2077",
+				"password": nw3Key,
+				"udp":      true,
+				"net":      "udp",
+				"morph":    true,
+				"cipher":   "aes",
+				"sni":      "edge.example.com",
+				"pin":      nw3Pin,
+			},
+		}, proxies)
+		_, err = adapter.ParseProxy(proxies[0])
+		assert.NoError(t, err)
+	})
+
+	t.Run("bare 32-hex key selects nw3 tcp", func(t *testing.T) {
+		link := "nowhere://" + nw3Key + "@example.com:443#nw3-bare"
+		proxies, err := ConvertsV2Ray([]byte(link))
+		assert.NoError(t, err)
+		assert.Len(t, proxies, 1)
+		assert.Equal(t, "tcp", proxies[0]["net"])
+		assert.NotContains(t, proxies[0], "up")
+		assert.NotContains(t, proxies[0], "down")
+		assert.NotContains(t, proxies[0], "alpn")
+		_, err = adapter.ParseProxy(proxies[0])
+		assert.NoError(t, err)
+	})
+
+	t.Run("morph=0 with valid cipher and first-value duplicate wins", func(t *testing.T) {
+		link := "nowhere://" + nw3Key + "@example.com:443?net=tcp&morph=0&cipher=aes&cipher=invalid&insecure=1#nw3-plain"
+		proxies, err := ConvertsV2Ray([]byte(link))
+		assert.NoError(t, err)
+		assert.Len(t, proxies, 1)
+		assert.Equal(t, false, proxies[0]["morph"])
+		assert.Equal(t, "aes", proxies[0]["cipher"])
+		assert.Equal(t, true, proxies[0]["skip-cert-verify"])
+		_, err = adapter.ParseProxy(proxies[0])
+		assert.NoError(t, err)
+	})
+
+	t.Run("invalid nw3 links are rejected", func(t *testing.T) {
+		for _, bad := range []string{
+			// Non-32-hex key with nw3 net=
+			"nowhere://secret@example.com:2077?net=tcp#bad-key",
+			// Invalid cipher even when morph=0
+			"nowhere://" + nw3Key + "@example.com:443?morph=0&cipher=AES#bad-cipher",
+			"nowhere://" + nw3Key + "@example.com:443?cipher=#empty-cipher",
+			// Invalid net
+			"nowhere://" + nw3Key + "@example.com:443?net=quic#bad-net",
+			// Combining nw2 and nw3 params
+			"nowhere://" + nw3Key + "@example.com:443?up=tcp&down=tcp&cipher=aes#mixed",
+			"nowhere://" + nw3Key + "@example.com:443?alpn=nw2&net=udp#mixed-alpn",
+			// Invalid pin
+			"nowhere://" + nw3Key + "@example.com:443?net=tcp&pin=nothex#bad-pin",
+		} {
+			proxies, err := ConvertsV2Ray([]byte(bad))
+			if err == nil {
+				assert.Empty(t, proxies, bad)
+			}
+		}
+	})
 }
 
 func TestConvertsV2RayNowhereRejectsLegacyALPN(t *testing.T) {
@@ -524,4 +590,103 @@ func TestConvertsV2RayNowhereMorph(t *testing.T) {
 	if err == nil {
 		assert.Empty(t, proxies)
 	}
+}
+
+// httpupgrade is a ws-opts mode of the ws transport, not a network of its
+// own, so links with type=httpupgrade must become network ws with
+// v2ray-http-upgrade set.
+func TestConvertsV2RayVlessHTTPUpgrade(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		link     string
+		fastOpen bool
+	}{
+		{"without ed", "vless://uuid@example.com:443?security=tls&type=httpupgrade&host=cdn.example.com&path=%2Fup#vless-hu", false},
+		{"with ed", "vless://uuid@example.com:443?security=tls&type=httpupgrade&host=cdn.example.com&path=%2Fup&ed=2048#vless-hu", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte(tt.link))
+			assert.Nil(t, err)
+			assert.Len(t, proxies, 1)
+			assert.Equal(t, "ws", proxies[0]["network"])
+
+			wsOpts, ok := proxies[0]["ws-opts"].(map[string]any)
+			assert.True(t, ok)
+			assert.Equal(t, true, wsOpts["v2ray-http-upgrade"])
+			assert.Equal(t, "/up", wsOpts["path"])
+			assert.Equal(t, "cdn.example.com", wsOpts["headers"].(map[string]any)["Host"])
+			if tt.fastOpen {
+				assert.Equal(t, true, wsOpts["v2ray-http-upgrade-fast-open"])
+			} else {
+				assert.NotContains(t, wsOpts, "v2ray-http-upgrade-fast-open")
+			}
+			assert.NotContains(t, wsOpts, "max-early-data")
+
+			_, err = adapter.ParseProxy(proxies[0])
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestConvertsV2RayVlessWSNotHTTPUpgrade(t *testing.T) {
+	proxies, err := ConvertsV2Ray([]byte("vless://uuid@example.com:443?security=tls&type=ws&host=cdn.example.com&path=%2Fws&ed=2048#vless-ws"))
+	assert.Nil(t, err)
+	assert.Len(t, proxies, 1)
+	assert.Equal(t, "ws", proxies[0]["network"])
+	wsOpts := proxies[0]["ws-opts"].(map[string]any)
+	assert.NotContains(t, wsOpts, "v2ray-http-upgrade")
+	assert.Equal(t, 2048, wsOpts["max-early-data"])
+}
+
+func TestConvertsV2RayVmessBase64HTTPUpgrade(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		path     string
+		fastOpen bool
+	}{
+		{"without ed", "/up", false},
+		{"with ed", "/up?ed=2048", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := `{"v":"2","ps":"vmess-hu","add":"server.example.com","port":"443",` +
+				`"id":"b831381d-6324-4d53-ad4f-8cda48b30811","aid":"0","scy":"auto",` +
+				`"net":"httpupgrade","type":"none","host":"cdn.example.com","path":"` + tt.path + `","tls":"tls"}`
+			vmessTest := "vmess://" + base64.StdEncoding.EncodeToString([]byte(payload))
+
+			proxies, err := ConvertsV2Ray([]byte(vmessTest))
+			assert.Nil(t, err)
+			assert.Len(t, proxies, 1)
+			assert.Equal(t, "ws", proxies[0]["network"])
+
+			wsOpts, ok := proxies[0]["ws-opts"].(map[string]any)
+			assert.True(t, ok)
+			assert.Equal(t, true, wsOpts["v2ray-http-upgrade"])
+			assert.Equal(t, "/up", wsOpts["path"])
+			assert.Equal(t, map[string]any{"Host": "cdn.example.com"}, wsOpts["headers"])
+			if tt.fastOpen {
+				assert.Equal(t, true, wsOpts["v2ray-http-upgrade-fast-open"])
+			} else {
+				assert.NotContains(t, wsOpts, "v2ray-http-upgrade-fast-open")
+			}
+			assert.NotContains(t, wsOpts, "max-early-data")
+
+			_, err = adapter.ParseProxy(proxies[0])
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestConvertsV2RayTrojanHTTPUpgrade(t *testing.T) {
+	proxies, err := ConvertsV2Ray([]byte("trojan://secret@example.com:443?security=tls&type=httpupgrade&host=cdn.example.com&path=%2Fup#trojan-hu"))
+	assert.Nil(t, err)
+	assert.Len(t, proxies, 1)
+	assert.Equal(t, "ws", proxies[0]["network"])
+
+	wsOpts, ok := proxies[0]["ws-opts"].(map[string]any)
+	assert.True(t, ok)
+	assert.Equal(t, true, wsOpts["v2ray-http-upgrade"])
+	assert.Equal(t, "/up", wsOpts["path"])
+
+	_, err = adapter.ParseProxy(proxies[0])
+	assert.NoError(t, err)
 }
